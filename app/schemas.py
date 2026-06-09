@@ -220,7 +220,7 @@ class FlightPlanResponse(FlightPlanBase):
 
 
 class PositionReportBase(BaseModel):
-    drone_id: int
+    drone_id: Optional[int] = None
     flight_plan_id: Optional[int] = None
     latitude: float
     longitude: float

@@ -100,10 +100,17 @@ async def update_drone_status(drone_id: int, status: schemas.DroneStatusEnum, db
 
 
 @router.post("/{drone_id}/position", response_model=schemas.PositionReportResponse, summary="上报无人机实时位置")
-async def report_position(pos: schemas.PositionReportCreate, db: Session = Depends(get_db)):
-    drone = db.query(models.Drone).filter(models.Drone.id == pos.drone_id).first()
+async def report_position(drone_id: int, pos: schemas.PositionReportCreate, db: Session = Depends(get_db)):
+    if pos.drone_id is not None and pos.drone_id != drone_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"无人机编号不一致：路径指定ID={drone_id}，请求体中ID={pos.drone_id}，请确认后重试"
+        )
+
+    effective_drone_id = drone_id
+    drone = db.query(models.Drone).filter(models.Drone.id == effective_drone_id).first()
     if not drone:
-        raise HTTPException(status_code=404, detail="无人机不存在")
+        raise HTTPException(status_code=404, detail=f"无人机ID={effective_drone_id}不存在")
 
     active_zones = db.query(models.AirspaceZone).filter(models.AirspaceZone.is_active == True).all()
     is_inside = True
@@ -122,7 +129,7 @@ async def report_position(pos: schemas.PositionReportCreate, db: Session = Depen
             break
 
     db_report = models.PositionReport(
-        drone_id=pos.drone_id,
+        drone_id=effective_drone_id,
         flight_plan_id=pos.flight_plan_id,
         latitude=pos.latitude,
         longitude=pos.longitude,
@@ -149,7 +156,7 @@ async def report_position(pos: schemas.PositionReportCreate, db: Session = Depen
 
     if not is_inside and geofence_breach_zones:
         violations = check_and_record_geofence_violation(
-            db, pos.drone_id, pos.latitude, pos.longitude, pos.altitude, pos.flight_plan_id
+            db, effective_drone_id, pos.latitude, pos.longitude, pos.altitude, pos.flight_plan_id
         )
 
         breach_msg = "、".join(geofence_breach_zones)
@@ -159,7 +166,7 @@ async def report_position(pos: schemas.PositionReportCreate, db: Session = Depen
             title="电子围栏越界告警",
             message=f"无人机{drone.serial_number}越界进入: {breach_msg}。位置: ({pos.latitude:.5f}, {pos.longitude:.5f})，高度: {pos.altitude:.1f}米。请立即改航！",
             flight_plan_id=pos.flight_plan_id,
-            drone_id=pos.drone_id,
+            drone_id=effective_drone_id,
             user_id=drone.owner_id,
             zone_id=current_zone_id
         )
@@ -208,7 +215,7 @@ async def report_position(pos: schemas.PositionReportCreate, db: Session = Depen
             title="低电量告警",
             message=f"无人机{drone.serial_number}电量低: {pos.battery_level:.1f}%，建议尽快降落。",
             flight_plan_id=pos.flight_plan_id,
-            drone_id=pos.drone_id,
+            drone_id=effective_drone_id,
             user_id=drone.owner_id
         )
         db.add(battery_alert)

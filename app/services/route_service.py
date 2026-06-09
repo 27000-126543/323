@@ -20,18 +20,23 @@ def calculate_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
 
 def is_point_in_zone(lat: float, lon: float, altitude: float,
                      zone: models.AirspaceZone) -> bool:
+    if not is_point_in_zone_2d(lat, lon, zone):
+        return False
+    if zone.min_altitude is not None and altitude < zone.min_altitude:
+        return False
+    if zone.max_altitude is not None and altitude > zone.max_altitude:
+        return False
+    return True
+
+
+def is_point_in_zone_2d(lat: float, lon: float, zone: models.AirspaceZone) -> bool:
     if zone.center_latitude and zone.center_longitude and zone.radius:
         dist = calculate_distance(lat, lon, zone.center_latitude, zone.center_longitude)
-        if dist <= zone.radius:
-            if zone.min_altitude <= altitude <= zone.max_altitude:
-                return True
-        return False
-
-    if (zone.min_latitude <= lat <= zone.max_latitude and
-            zone.min_longitude <= lon <= zone.max_longitude):
-        if zone.min_altitude <= altitude <= zone.max_altitude:
-            return True
-    return False
+        return dist <= zone.radius
+    return (zone.min_latitude is not None and zone.max_latitude is not None
+            and zone.min_longitude is not None and zone.max_longitude is not None
+            and zone.min_latitude <= lat <= zone.max_latitude
+            and zone.min_longitude <= lon <= zone.max_longitude)
 
 
 def generate_waypoints(start_lat: float, start_lon: float,
@@ -96,40 +101,84 @@ def check_airspace_conflicts(db: Session, waypoints: List[schemas.Waypoint],
         models.AirspaceZone.is_active == True
     ).all()
 
+    violated_zones = set()
+
     for wp in waypoints:
+        wp_alt = wp.altitude or 0
         for zone in zones:
-            if zone.temporarily_closed:
-                if is_point_in_zone(wp.latitude, wp.longitude, wp.altitude or 0, zone):
-                    conflict_found = True
-                    close_info = f"(关闭至{zone.close_until})" if zone.close_until else ""
-                    issues.append(f"航线经过临时关闭空域: {zone.name} {close_info}")
-                    suggestions.append({
-                        "type": "reroute",
-                        "description": f"建议绕开空域{zone.name}，调整航线纬度±0.01°",
-                        "suggested_altitude": None
-                    })
+            zone_key = zone.id
 
-            if zone.zone_type in [models.AirspaceZoneType.PROHIBITED, models.AirspaceZoneType.RESTRICTED]:
-                if is_point_in_zone(wp.latitude, wp.longitude, wp.altitude or 0, zone):
-                    conflict_found = True
-                    issues.append(f"航线穿越{zone.zone_type.value}空域: {zone.name}")
-                    alt_suggest = zone.max_altitude + 20 if zone.max_altitude < 500 else None
-                    suggestions.append({
-                        "type": "altitude",
-                        "description": f"建议调整飞行高度至{alt_suggest}米以上" if alt_suggest else "建议绕行",
-                        "suggested_altitude": alt_suggest
-                    })
+            if not is_point_in_zone_2d(wp.latitude, wp.longitude, zone):
+                continue
 
-            if wp.altitude and zone.max_altitude:
-                if is_point_in_zone(wp.latitude, wp.longitude, wp.altitude, zone):
-                    if wp.altitude > zone.max_altitude:
-                        conflict_found = True
-                        issues.append(f"高度超过空域{zone.name}限制({zone.max_altitude}米)")
-                        suggestions.append({
-                            "type": "altitude",
-                            "description": f"建议降低高度至{zone.max_altitude - 10}米以下",
-                            "suggested_altitude": zone.max_altitude - 10
-                        })
+            if zone.temporarily_closed and zone_key not in violated_zones:
+                conflict_found = True
+                violated_zones.add(zone_key)
+                close_info = f"(关闭至{zone.close_until.strftime('%Y-%m-%d %H:%M')})" if zone.close_until else ""
+                issues.append(f"航线经过临时关闭空域: {zone.name} {close_info}")
+                suggestions.append({
+                    "type": "reroute",
+                    "description": f"空域{zone.name}临时关闭，建议绕开或调整时段",
+                    "suggested_altitude": None
+                })
+                continue
+
+            if zone.zone_type in [models.AirspaceZoneType.PROHIBITED] and zone_key not in violated_zones:
+                conflict_found = True
+                violated_zones.add(zone_key)
+                issues.append(f"航线穿越禁飞空域: {zone.name}，严禁任何无人机进入")
+                suggestions.append({
+                    "type": "reroute",
+                    "description": f"{zone.name}为禁飞区，必须绕行！建议调整航线纬度±0.02°避开该区域",
+                    "suggested_altitude": None
+                })
+                continue
+
+            if zone.zone_type in [models.AirspaceZoneType.RESTRICTED] and zone_key not in violated_zones:
+                conflict_found = True
+                violated_zones.add(zone_key)
+                issues.append(f"航线穿越限制空域: {zone.name}，需获得特殊许可")
+                alt_suggest = zone.max_altitude + 30 if zone.max_altitude and zone.max_altitude < 500 else None
+                suggestions.append({
+                    "type": "altitude",
+                    "description": f"建议申请许可或提升高度至{alt_suggest}米以上绕行" if alt_suggest else "建议绕行并申请许可",
+                    "suggested_altitude": alt_suggest
+                })
+                continue
+
+            if zone.max_altitude is not None and wp_alt > zone.max_altitude and zone_key not in violated_zones:
+                conflict_found = True
+                violated_zones.add(zone_key)
+                over_alt = wp_alt - zone.max_altitude
+                zone_type_desc = {
+                    models.AirspaceZoneType.CONTROLLED: "管制区",
+                    models.AirspaceZoneType.RESTRICTED: "限制区",
+                    models.AirspaceZoneType.DANGER: "危险区",
+                    models.AirspaceZoneType.PROHIBITED: "禁飞区",
+                    models.AirspaceZoneType.AGRICULTURAL: "农业作业区",
+                    models.AirspaceZoneType.FREELY_USABLE: "自由飞行区",
+                }.get(zone.zone_type, "空域")
+
+                issues.append(
+                    f"【{zone_type_desc}超高】{zone.name}: "
+                    f"计划高度{wp_alt:.0f}米，限高{zone.max_altitude:.0f}米，超高{over_alt:.0f}米"
+                )
+
+                safe_alt = max(0, zone.max_altitude - 5)
+                special_note = ""
+                if zone.zone_type == models.AirspaceZoneType.AGRICULTURAL:
+                    special_note = "（农业作业区为植保作业专用，需低飞避免漂移）"
+                elif zone.zone_type == models.AirspaceZoneType.FREELY_USABLE:
+                    special_note = "（休闲飞行区，低空更安全）"
+                elif zone.zone_type == models.AirspaceZoneType.CONTROLLED:
+                    special_note = "（管制区需严格遵守高度限制）"
+
+                suggestions.append({
+                    "type": "altitude",
+                    "description": f"建议将高度降至{safe_alt:.0f}米以下{special_note}",
+                    "suggested_altitude": round(safe_alt, 0)
+                })
+                continue
 
     existing_plans = db.query(models.FlightPlan).filter(
         models.FlightPlan.status.in_([
@@ -159,7 +208,7 @@ def check_airspace_conflicts(db: Session, waypoints: List[schemas.Waypoint],
                 })
                 suggestions.append({
                     "type": "altitude",
-                    "description": f"建议调整高度至{alt_suggest:.0f}米以避让",
+                    "description": f"建议调整高度至{alt_suggest:.0f}米以避让（与现有计划保持50米高差）",
                     "suggested_altitude": alt_suggest
                 })
 

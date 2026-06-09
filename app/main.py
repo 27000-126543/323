@@ -1,16 +1,25 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from datetime import datetime
+from datetime import datetime, timedelta
 import contextlib
+import asyncio
 
 from .database import engine, Base, SessionLocal
 from . import models
+from .services.report_service import generate_daily_report
 from .routers.flight_plans import router as flight_plans_router
 from .routers.drones import router as drones_router
 from .routers.airspace import router as airspace_router
 from .routers.credits import router as credits_router
 from .routers.billing_reports import billing_router, report_router
 from .routers.users_ws import user_router, ws_router
+
+
+DAILY_REPORT_GENERATION_HOUR = 0
+DAILY_REPORT_GENERATION_MINUTE = 5
+AUTO_TASK_INTERVAL_SECONDS = 300
+
+background_tasks = set()
 
 
 def init_db_sample_data():
@@ -179,13 +188,99 @@ def init_db_sample_data():
         db.close()
 
 
+def generate_today_report():
+    db = SessionLocal()
+    try:
+        report = generate_daily_report(db)
+        today = datetime.utcnow().strftime("%Y-%m-%d")
+        print(f"[{datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}] 已生成{today}空域运行报告 "
+              f"(ID={report.id}, 飞行架次={report.total_flights})")
+        return report
+    except Exception as e:
+        print(f"生成每日报告失败: {e}")
+        return None
+    finally:
+        db.close()
+
+
+def check_and_generate_missing_reports(days_back: int = 7):
+    db = SessionLocal()
+    try:
+        today = datetime.utcnow().date()
+        generated_count = 0
+        for i in range(days_back):
+            check_date = today - timedelta(days=i)
+            start_of_day = datetime.combine(check_date, datetime.min.time())
+            existing = db.query(models.DailyReport).filter(
+                models.DailyReport.report_date == start_of_day
+            ).first()
+            if not existing:
+                report = generate_daily_report(db, start_of_day)
+                if report:
+                    generated_count += 1
+        if generated_count > 0:
+            print(f"[定时任务] 补生成了{generated_count}份历史报告")
+        return generated_count
+    except Exception as e:
+        print(f"检查历史报告失败: {e}")
+        return 0
+    finally:
+        db.close()
+
+
+async def daily_report_scheduler():
+    last_generated_date = None
+    while True:
+        try:
+            now = datetime.utcnow()
+            today = now.date()
+
+            if last_generated_date != today:
+                target_time = now.replace(
+                    hour=DAILY_REPORT_GENERATION_HOUR,
+                    minute=DAILY_REPORT_GENERATION_MINUTE,
+                    second=0,
+                    microsecond=0
+                )
+
+                if now >= target_time:
+                    generate_today_report()
+                    last_generated_date = today
+                    check_and_generate_missing_reports(7)
+
+            await asyncio.sleep(AUTO_TASK_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            print("[定时任务] 每日报告生成任务已停止")
+            break
+        except Exception as e:
+            print(f"[定时任务] 异常: {e}")
+            await asyncio.sleep(AUTO_TASK_INTERVAL_SECONDS)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     print("正在初始化数据库...")
     Base.metadata.create_all(bind=engine)
     init_db_sample_data()
+
+    print("正在生成今日空域运行报告...")
+    generate_today_report()
+    check_and_generate_missing_reports(7)
+
+    print("正在启动后台定时任务（每日报告自动生成）...")
+    task = asyncio.create_task(daily_report_scheduler())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+    print(f"定时任务配置: 每日{DAILY_REPORT_GENERATION_HOUR:02d}:{DAILY_REPORT_GENERATION_MINUTE:02d}自动生成报告，"
+          f"每{AUTO_TASK_INTERVAL_SECONDS}秒检查一次")
     print("系统启动完成，API文档: http://127.0.0.1:8000/docs")
     yield
+    print("正在关闭系统...")
+    for task in list(background_tasks):
+        task.cancel()
+    await asyncio.gather(*background_tasks, return_exceptions=True)
+    print("系统已正常关闭")
 
 
 app = FastAPI(
@@ -193,21 +288,21 @@ app = FastAPI(
     description="""
     低空空域管理系统后端API，提供以下核心功能：
     
-    🛫 **飞行计划管理**: 根据空域、气象、历史冲突自动生成推荐航线并校验合规性
+    飞行计划管理: 根据空域、气象、历史冲突自动生成推荐航线并校验合规性
     
-    📡 **无人机实时监控**: 位置上报、电子围栏越界检测、实时告警
+    无人机实时监控: 位置上报、电子围栏越界检测、实时告警
     
-    🚦 **智能调度系统**: 多机冲突检测、优先级调度、起降时序分配
+    智能调度系统: 多机冲突检测、优先级调度、起降时序分配
     
-    ⚠️ **突发事件处理**: 空域临时关闭、改航/返航建议推送
+    突发事件处理: 空域临时关闭、改航/返航建议推送
     
-    💳 **信用分系统**: 违规自动扣分、低于阈值限制飞行权限
+    信用分系统: 违规自动扣分、低于阈值限制飞行权限
     
-    💰 **计费系统**: 农业植保等任务自动计费、对账单生成
+    计费系统: 农业植保等任务自动计费、对账单生成
     
-    📊 **统计报告**: 每日空域运行报告、多维度统计、数据导出
+    统计报告: 每日空域运行报告、多维度统计、数据导出
     
-    🔔 **实时推送**: WebSocket通知飞手、空管、监管三方
+    实时推送: WebSocket通知飞手、空管、监管三方
     """,
     version="1.0.0",
     lifespan=lifespan
@@ -228,6 +323,11 @@ def root():
         "name": "智慧低空空域管理与无人机调度系统",
         "version": "1.0.0",
         "status": "running",
+        "auto_task": {
+            "enabled": True,
+            "daily_report_generation": f"每日{DAILY_REPORT_GENERATION_HOUR:02d}:{DAILY_REPORT_GENERATION_MINUTE:02d}自动生成",
+            "check_interval_seconds": AUTO_TASK_INTERVAL_SECONDS
+        },
         "docs": {
             "swagger_ui": "/docs",
             "redoc": "/redoc"
@@ -254,8 +354,39 @@ def root():
 def health_check():
     return {
         "status": "healthy",
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": datetime.utcnow().isoformat(),
+        "auto_tasks_running": len(background_tasks) > 0
     }
+
+
+@app.get("/api/system/scheduler-status", tags=["系统"])
+def scheduler_status():
+    today = datetime.utcnow().date()
+    start_of_day = datetime.combine(today, datetime.min.time())
+    db = SessionLocal()
+    try:
+        today_report = db.query(models.DailyReport).filter(
+            models.DailyReport.report_date == start_of_day
+        ).first()
+        return {
+            "scheduler": {
+                "enabled": True,
+                "tasks_running": len(background_tasks),
+                "daily_generation_time": f"{DAILY_REPORT_GENERATION_HOUR:02d}:{DAILY_REPORT_GENERATION_MINUTE:02d}",
+                "check_interval_seconds": AUTO_TASK_INTERVAL_SECONDS
+            },
+            "today_report": {
+                "generated": today_report is not None,
+                "report_id": today_report.id if today_report else None,
+                "generated_at": today_report.created_at.isoformat() if today_report else None,
+                "total_flights": today_report.total_flights if today_report else 0
+            } if today_report else {
+                "generated": False,
+                "note": "今日报告尚未生成，将在指定时间自动创建或可调用接口手动生成"
+            }
+        }
+    finally:
+        db.close()
 
 
 app.include_router(flight_plans_router)

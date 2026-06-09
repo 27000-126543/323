@@ -1,2 +1,0 @@
-﻿UnicodeEncodeError: 'gbk' codec can't encode character '\U0001f4
-c9' in position 12: illegal multibyte sequence
